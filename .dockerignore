@@ -19,4 +19,4 @@ frontend/.next/
 
 # Docs / OS cruft
 .DS_Store
-README.md
+**/*.md
