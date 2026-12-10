@@ -101,6 +101,27 @@ class JobService:
             await self.session.commit()
             return job_id, JobStatus.DONE, True
 
+        # Already being scored? Attach to that job rather than starting a
+        # second run of identical work.
+        #
+        # Scoring is deterministic, so two concurrent runs of one protein
+        # cannot disagree -- they can only both cost. On 2026-12-08 a visitor
+        # submitted a 414-residue protein three times in five minutes, having
+        # no way to tell the first click had registered. That became three
+        # scoring runs: two completed at 985s and 926s for byte-identical
+        # results, and the third saturated the worker's two slots until Cloud
+        # Tasks gave up on it. Roughly 32 minutes of 8-vCPU time for one
+        # answer, and three aborted dispatches as a side effect.
+        #
+        # Deliberately ahead of the budget guard, for the same reason the
+        # cache check is: joining work already paid for adds no cost, so it
+        # must never be counted or refused. No new Job row either -- one
+        # scoring run should leave one row, or the budget would count a
+        # visitor's impatience as real work.
+        inflight = await self._find_inflight(sequence_hash, model_id)
+        if inflight is not None:
+            return inflight.job_id, JobStatus(inflight.status), False
+
         # Only now, once we know this needs real work, does the cost guard
         # apply. Placing it after the cache check is the whole point: a cache
         # hit costs nothing and must never be refused.
@@ -137,6 +158,50 @@ class JobService:
     # negative. Thirty seconds is far outside any plausible skew between two
     # NTP-synced hosts while still sitting well below the shortest genuine run.
     _MIN_REAL_JOB_SECONDS = 30
+
+    # How long a queued/running job may be believed. Cloud Tasks gives a job
+    # at most `dispatch_deadline` (1800s), so past that nothing is coming:
+    # the row is a corpse, not work in progress.
+    _INFLIGHT_STALE_SECONDS = 1800
+
+    async def _find_inflight(self, sequence_hash: str, model_id: str) -> Job | None:
+        """
+        A live queued/running job for this (protein, model), or None.
+
+        Anything past the dispatch deadline is marked abandoned on the way
+        past, so the sweep is self-healing: a job the worker never finished
+        stops masquerading as in progress, and whoever is polling it gets a
+        failure instead of an endless spinner. Seven such rows had
+        accumulated before this existed, the oldest for three months.
+        """
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            seconds=self._INFLIGHT_STALE_SECONDS
+        )
+        result = await self.session.execute(
+            select(Job)
+            .where(
+                Job.sequence_hash == sequence_hash,
+                Job.model_id == model_id,
+                Job.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
+            )
+            .order_by(Job.created_at.desc())
+        )
+        live: Job | None = None
+        abandoned = False
+        for job in result.scalars():
+            if job.created_at.replace(tzinfo=timezone.utc) >= cutoff:
+                live = live or job
+            else:
+                job.status = JobStatus.ERROR.value
+                job.error = (
+                    "Abandoned: the worker never reported completion within "
+                    "the dispatch deadline. Re-submit to score this protein."
+                )
+                job.finished_at = datetime.now(timezone.utc)
+                abandoned = True
+        if abandoned:
+            await self.session.commit()
+        return live
 
     async def _assert_daily_budget(self) -> None:
         """

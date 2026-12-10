@@ -5,6 +5,7 @@ These cover the two ways a malformed job request used to get through, both
 of which cost real money rather than merely returning an ugly response.
 """
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from api.services.job_service import (
 from api.services.uniprot_client import _echo_safe
 from config import get_settings
 from contracts.schemas import JobStatus
+from db.models import Job
 
 
 def as_session(fake: Any) -> AsyncSession:
@@ -89,25 +91,39 @@ async def test_unknown_protein_is_rejected_and_nothing_is_dispatched() -> None:
 
 
 class _ScriptedSession:
-    """Protein always exists; cache state and the 24h count are configurable."""
+    """
+    Protein always exists; cache state, the 24h count and any in-flight jobs
+    are configurable.
 
-    def __init__(self, *, cached: bool, jobs_today: int) -> None:
+    The three queries `create_or_reuse` makes, in order: the protein row, the
+    score matrix, then any job already queued or running for this protein.
+    """
+
+    def __init__(
+        self, *, cached: bool, jobs_today: int, inflight: list | None = None
+    ) -> None:
         self.cached = cached
         self.jobs_today = jobs_today
+        self.inflight = inflight or []
         self.added: list = []
         self._executes = 0
 
     async def execute(self, *args, **kwargs):  # noqa: ANN002, ANN003
         self._executes += 1
-        is_protein_lookup = self._executes == 1
+        stage = self._executes
         cached = self.cached
+        inflight = self.inflight
 
         class _Result:
             @staticmethod
             def scalar_one_or_none():
-                if is_protein_lookup:
+                if stage == 1:
                     return "a" * 64  # the protein row exists
                 return object() if cached else None  # the score matrix
+
+            @staticmethod
+            def scalars():
+                return iter(inflight)
 
         return _Result()
 
@@ -252,3 +268,85 @@ def test_echo_safe_strips_control_characters_and_truncates() -> None:
     assert len(long) <= 61 and long.endswith("…")
     # Ordinary input is untouched.
     assert _echo_safe("TP53") == "TP53"
+
+
+def _job(status: str, *, age_seconds: int, job_id: str = "live-job") -> Job:
+    return Job(
+        job_id=job_id,
+        sequence_hash="a" * 64,
+        model_id=get_settings().default_model_id,
+        status=status,
+        created_at=datetime.now(timezone.utc) - timedelta(seconds=age_seconds),
+    )
+
+
+async def test_a_protein_already_being_scored_is_joined_not_rescored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The duplicate-submission case. Scoring is deterministic, so a second run
+    can only cost -- and in production three clicks on one 414-residue protein
+    became two complete scoring runs plus an aborted dispatch.
+    """
+    _with_limit(monkeypatch, 15)
+    session = _ScriptedSession(
+        cached=False, jobs_today=0, inflight=[_job("running", age_seconds=120)]
+    )
+    dispatcher = _RecordingDispatcher()
+    svc = JobService(session=as_session(session), dispatcher=dispatcher)
+
+    job_id, status, cached = await svc.create_or_reuse(
+        "a" * 64, get_settings().default_model_id
+    )
+
+    assert job_id == "live-job"
+    assert status is JobStatus.RUNNING
+    assert cached is False
+    assert dispatcher.calls == [], "must not enqueue a second run"
+    assert session.added == [], "must not write a second job row"
+
+
+async def test_joining_a_running_job_is_never_refused_by_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attaching to work already paid for adds no cost, so the cap mustn't bite."""
+    _with_limit(monkeypatch, 0)  # the emergency brake, fully on
+    session = _ScriptedSession(
+        cached=False, jobs_today=9_999, inflight=[_job("queued", age_seconds=60)]
+    )
+    dispatcher = _RecordingDispatcher()
+    svc = JobService(session=as_session(session), dispatcher=dispatcher)
+
+    job_id, status, _ = await svc.create_or_reuse(
+        "a" * 64, get_settings().default_model_id
+    )
+
+    assert job_id == "live-job"
+    assert status is JobStatus.QUEUED
+    assert dispatcher.calls == []
+
+
+async def test_a_job_past_the_dispatch_deadline_is_abandoned_not_joined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Past the deadline nothing is coming. Joining it would hang the visitor
+    forever, which is how seven orphaned rows accumulated before this existed.
+    """
+    _with_limit(monkeypatch, 15)
+    stale = _job("queued", age_seconds=3600, job_id="corpse")
+    session = _ScriptedSession(cached=False, jobs_today=0, inflight=[stale])
+    dispatcher = _RecordingDispatcher()
+    svc = JobService(session=as_session(session), dispatcher=dispatcher)
+
+    job_id, status, cached = await svc.create_or_reuse(
+        "a" * 64, get_settings().default_model_id
+    )
+
+    assert job_id != "corpse", "a dead job must not be handed back"
+    assert status is JobStatus.QUEUED
+    assert cached is False
+    assert len(dispatcher.calls) == 1, "the work still needs doing"
+    assert stale.status == JobStatus.ERROR.value
+    assert stale.error is not None and "Abandoned" in stale.error
+    assert stale.finished_at is not None
