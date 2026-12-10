@@ -76,7 +76,11 @@ class AnnotationService:
                     )
                 )
 
-        features = await self.client.fetch_variants(uniprot_id)
+        # Position-scoped: the whole-entry payload is 13.4MB for TP53 and the
+        # API scales to zero, so cold instances paid that on every visit.
+        features = await self.client.fetch_variants(
+            uniprot_id, position=sub.position
+        )
         matches = [
             f
             for f in features

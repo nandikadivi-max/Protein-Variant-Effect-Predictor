@@ -32,7 +32,9 @@ class _FakeClient:
     def __init__(self, features):
         self.features = features
 
-    async def fetch_variants(self, accession):
+    async def fetch_variants(self, accession, position=None):
+        # Mirrors the real client: position narrows the request server-side,
+        # and the service still does its own exact begin/wt/alt matching.
         return self.features
 
 

@@ -70,7 +70,7 @@ def test_absent_db_degrades_gracefully(tmp_path, monkeypatch):
 
 
 class _NoEbiClient:
-    async def fetch_variants(self, accession):
+    async def fetch_variants(self, accession, position=None):
         return []
 
 
