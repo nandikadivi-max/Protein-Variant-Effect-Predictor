@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.services.job_dispatcher import JobDispatcher
@@ -136,7 +137,17 @@ class JobService:
             status=JobStatus.QUEUED.value,
         )
         self.session.add(job)
-        await self.session.commit()
+        try:
+            await self.session.commit()
+        except IntegrityError:
+            # Lost a race: another request created a live job for this
+            # protein between our in-flight check and this insert, and the
+            # partial unique index refused the second. Join the winner.
+            await self.session.rollback()
+            winner = await self._find_inflight(sequence_hash, model_id)
+            if winner is None:
+                raise
+            return winner.job_id, JobStatus(winner.status), False
 
         if self.dispatcher is None:
             raise RuntimeError("JobService needs a dispatcher to enqueue work")

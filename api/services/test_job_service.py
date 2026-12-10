@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.services.job_service import (
@@ -350,3 +351,46 @@ async def test_a_job_past_the_dispatch_deadline_is_abandoned_not_joined(
     assert stale.status == JobStatus.ERROR.value
     assert stale.error is not None and "Abandoned" in stale.error
     assert stale.finished_at is not None
+
+
+class _LosesTheRaceSession(_ScriptedSession):
+    """
+    Nothing is live when checked, but another request inserts a live job
+    before this one commits, so the partial unique index refuses the insert.
+    """
+
+    def __init__(self, winner: Job) -> None:
+        super().__init__(cached=False, jobs_today=0)
+        self.winner = winner
+        self.rolled_back = False
+
+    async def commit(self) -> None:
+        if not self.rolled_back:
+            raise IntegrityError("INSERT INTO jobs", {}, Exception("duplicate key"))
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+        self.inflight = [self.winner]  # the re-check now sees the winner
+
+
+async def test_losing_the_insert_race_joins_the_winner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Two requests within milliseconds both see nothing running. The database
+    lets only one live job in; the loser must hand back the winner's job,
+    not a 500, and must not enqueue a second scoring run.
+    """
+    _with_limit(monkeypatch, 15)
+    session = _LosesTheRaceSession(_job("queued", age_seconds=0, job_id="winner"))
+    dispatcher = _RecordingDispatcher()
+    svc = JobService(session=as_session(session), dispatcher=dispatcher)
+
+    job_id, status, cached = await svc.create_or_reuse(
+        "a" * 64, get_settings().default_model_id
+    )
+
+    assert job_id == "winner"
+    assert status is JobStatus.QUEUED
+    assert cached is False
+    assert dispatcher.calls == [], "the loser must not dispatch"

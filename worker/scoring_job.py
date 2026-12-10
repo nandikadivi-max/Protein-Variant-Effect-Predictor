@@ -13,12 +13,18 @@ Note this module does not import torch: it takes an already-constructed
 import asyncio
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from api.services.job_service import JobService
 from db.models import Protein, ScoreMatrix
 from db.session import async_session_factory
 from domain.scoring import Scorer
 from storage.matrix_store import get_matrix_store
+
+SUPERSEDED = (
+    "Superseded: another job for this protein was already queued or "
+    "running, so this one stood down rather than score it twice."
+)
 
 
 async def run_scoring(
@@ -45,7 +51,23 @@ async def run_scoring(
     try:
         # --- Session 1: claim the job and read the sequence. Short. ---
         async with async_session_factory() as session:
-            await JobService(session=session).mark_running(job_id)
+            try:
+                await JobService(session=session).mark_running(job_id)
+            except IntegrityError:
+                # Only one job per protein may be live. This is a Cloud Tasks
+                # retry of a job that was given up on, and a newer job for the
+                # same protein now holds the slot. Scoring here would duplicate
+                # that work. Returning normally, rather than raising, is what
+                # stops Cloud Tasks from retrying it twice more.
+                await session.rollback()
+                await JobService(session=session).mark_error(
+                    job_id, error_message=SUPERSEDED
+                )
+                return {
+                    "sequence_hash": sequence_hash,
+                    "model_id": model_id,
+                    "superseded": True,
+                }
             result = await session.execute(
                 select(Protein).where(Protein.sequence_hash == sequence_hash)
             )

@@ -13,7 +13,7 @@ and contracts/ being shared, torch-free packages.
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -87,6 +87,18 @@ class Structure(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (
+        # At most one live job per (protein, model). See migration 0005: the
+        # application-level check in JobService cannot see a request that is
+        # in flight at the same instant, so the database is the arbiter.
+        Index(
+            "uq_jobs_one_live_per_protein",
+            "sequence_hash",
+            "model_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )
 
     job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     sequence_hash: Mapped[str] = mapped_column(
