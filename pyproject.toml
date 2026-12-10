@@ -60,8 +60,16 @@ target-version = "py311"
 "tests/*.py" = ["E402"]
 
 [[tool.mypy.overrides]]
-# Neither ships a py.typed marker.
-module = ["google.cloud.*", "pydssp.*"]
+# None of these ship a py.typed marker. functions_framework and
+# googleapiclient are the Cloud Function's own deps, installed from
+# infra/killswitch/requirements.txt at deploy time rather than into this
+# venv, so they are never importable here.
+module = [
+    "google.cloud.*",
+    "pydssp.*",
+    "functions_framework.*",
+    "googleapiclient.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
